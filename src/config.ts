@@ -17,9 +17,13 @@ function flag(value: string | undefined, fallback: boolean): boolean {
 export const config = {
   apiKey: (process.env.DEEPSEEK_API_KEY ?? '').trim(),
   baseURL: (process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com').replace(/\/+$/, ''),
-  model: process.env.MODEL ?? 'deepseek-v4-flash',
+  // 官方模型 id 只有 deepseek-flash（V4.1-Flash，1M 上下文）与 deepseek-v4-pro。
+  // 注意不存在 deepseek-v4-flash 这个 id，写成它会直接 400。
+  model: process.env.MODEL ?? 'deepseek-flash',
 
   enableDeepSeekSearch: flag(process.env.ENABLE_DEEPSEEK_SEARCH, true),
+  // Bing RSS 免 Key，默认开启：保证「多后端融合」在无第三方 Key 时依然成立
+  enableBingSearch: flag(process.env.ENABLE_BING_SEARCH, true),
   tavilyKey: (process.env.TAVILY_API_KEY ?? '').trim(),
   serperKey: (process.env.SERPER_API_KEY ?? '').trim(),
 

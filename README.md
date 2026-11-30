@@ -42,10 +42,11 @@
               │ 多后端融合(RRF)  │     │ 本地提取+API兜底  │
               └─────────┬────────┘     └─────────┬─────────┘
                         │                        │
-        ┌───────────────┼──────────────┐         │
-        ▼               ▼              ▼         ▼
-   DeepSeek Search   Tavily        Serper   DeepSeek Fetch
-   /v1/tools/search            google.serper  /v1/tools/fetch
+        ┌──────────┬────┴────────┬──────────────┐         │
+        ▼          ▼             ▼              ▼         ▼
+   DeepSeek    Bing(免Key)    Tavily        Serper   DeepSeek Fetch
+   Search                                 google.serper  /v1/tools/fetch
+   /v1/tools/search
 ```
 
 ## 4. 目录结构
@@ -58,11 +59,14 @@ dsh-mini/
 │   ├── config.ts           # 环境变量收敛
 │   ├── llm.ts              # DeepSeek 客户端（OpenAI 兼容）
 │   ├── search/
-│   │   └── fusion.ts       # 三个后端 + URL 归一化 + RRF 融合
+│   │   └── fusion.ts       # 四个后端 + URL 归一化 + RRF 融合
 │   └── tools/
 │       ├── registry.ts     # 工具注册表
 │       ├── web-search.ts   # 搜索工具定义
 │       └── web-fetch.ts    # 抓取工具定义 + HTML 正文提取
+├── scripts/
+│   ├── smoke.ts            # 离线自测（不联网、不花钱）
+│   └── live.ts             # 联网自检（验证各后端与融合链路）
 ├── .env.example
 ├── package.json
 └── tsconfig.json
@@ -99,8 +103,9 @@ npm run build && npm start
 | --- | --- | --- | --- |
 | `DEEPSEEK_API_KEY` | ✅ | — | DeepSeek API Key |
 | `DEEPSEEK_BASE_URL` | | `https://api.deepseek.com` | 服务地址 |
-| `MODEL` | | `deepseek-v4-flash` | 对话模型 |
+| `MODEL` | | `deepseek-flash` | 对话模型（可选 `deepseek-v4-pro`） |
 | `ENABLE_DEEPSEEK_SEARCH` | | `1` | 是否启用官方 Search API 作为后端 |
+| `ENABLE_BING_SEARCH` | | `1` | 是否启用 Bing 免 Key 后端（默认开启，保证无第三方 Key 时也在融合） |
 | `TAVILY_API_KEY` | | 空 | 配了才启用 Tavily 后端 |
 | `SERPER_API_KEY` | | 空 | 配了才启用 Serper 后端 |
 | `MAX_STEPS` | | `8` | 单轮最大模型调用次数 |
@@ -108,6 +113,7 @@ npm run build && npm start
 | `FETCH_MAX_CHARS` | | `12000` | 抓取正文截断长度 |
 
 > 搜索后端是**可插拔**的：只配一个能跑，配三个就自动融合。
+> 只配 `DEEPSEEK_API_KEY` 时也有 2 个源（DeepSeek + Bing），融合链路不会退化成单源。
 
 ## 7. 两个关键设计
 
@@ -129,6 +135,10 @@ score(d) = Σ_i  1 / (K + rank_i(d))        K = 60
 
 去重靠 URL 归一化：去掉 `#hash`、剔除 `utm_*`/`gclid` 等追踪参数、query 参数排序、统一小写域名。
 
+**同分怎么排**：纯 RRF 有一个副作用——各源的第 1 名得分完全相同（都是 `1/(60+1)`），排序会退化成「按后端声明顺序」，导致 Bing 那种导航型首页压在语义检索结果前面。因此排序时加了两级 tie-break：先比后端自带的 `nativeScore`（DeepSeek 的 `rerank_score`、Tavily 的相似度），再比原始名次。
+
+**一个必须如实说明的局限**：RRF 的收益来自「同一个 URL 被多个源同时召回」。实测中 DeepSeek 官方搜索偏新闻/语义召回，Bing 偏导航型结果，两者结果集**重叠率很低**，多数查询下融合退化为「并集 + 跨源去重」。想演示真正的高重叠融合，需要接入语料相近的源（如同时配 Tavily 与 Serper）。这一点在 `scripts/live.ts` 的输出里会直接标出来，不做粉饰。
+
 ### 7.2 web_fetch 双通道
 
 1. **本地抓取优先**：15s 超时、2MB 上限、UA 伪装、自动跟随重定向
@@ -146,15 +156,38 @@ score(d) = Σ_i  1 / (K + rank_i(d))        K = 60
 | `/clear` | 清空上下文 |
 | `/exit` | 退出 |
 
-## 9. Roadmap
+## 9. 自测与验证记录
+
+```bash
+npm run smoke    # 离线：14 项断言，不联网、不花钱
+npm run live     # 联网：打印各后端结果数、耗时、去重与融合情况
+npm run typecheck
+```
+
+`smoke.ts` 覆盖：URL 归一化、RRF 跨源去重、摘要择优、同分 tie-break、Bing 结果解析、HTML 正文提取（含剔除 nav/footer）。
+
+**已实测通过（2026-11-30）**
+
+| 项目 | 结果 |
+| --- | --- |
+| `tsc --noEmit` | 通过，无类型错误 |
+| `smoke.ts` | 14/14 PASS |
+| 端到端对话 | 模型自主发起 2 次 `web_search` + 3 次 `web_fetch`，输出带来源的回答 |
+| 双源检索耗时 | 约 0.8–1.6 s（DeepSeek 8 条 + Bing 8 条并行） |
+| 官方接口 | `/v1/tools/search`、`/v1/tools/fetch` 均返回 200 |
+| 可用模型 id | `deepseek-flash`（V4.1-Flash，1M 上下文）、`deepseek-v4-pro` |
+
+> 踩坑记录：模型 id 写成 `deepseek-v4-flash` 会直接报错，官方只认 `deepseek-flash`。
+
+## 10. Roadmap
 
 - [ ] 流式输出（SSE）
 - [ ] 工具调用并行化（同一轮多个 tool_call 并发执行）
 - [ ] 搜索结果缓存（同一 query 不重复计费）
-- [ ] 更多后端（Bing / Brave / 自建 SearXNG）
+- [ ] 更多后端（Brave / 自建 SearXNG）
 - [ ] 会话持久化到本地 JSON
 
-## 10. 声明
+## 11. 声明
 
 - 架构设计参考 dsh 的公开文档与设计思想，**实现代码为本项目自行编写**
 - 未复制任何第三方 agent 框架的源码

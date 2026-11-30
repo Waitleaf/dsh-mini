@@ -78,7 +78,8 @@ const deepseekSearch: SearchBackend = {
     const data = (await res.json()) as { results?: any[] };
     return (data.results ?? []).map((r, i) => ({
       title: String(r.title ?? ''),
-      url: String(r.url ?? ''),
+      // 官方接口返回的 url 常带 #1 这类片段尾缀，去掉后再参与去重与展示
+      url: String(r.url ?? '').replace(/#.*$/, ''),
       // summary 是长摘要（600-800 字），更适合喂给模型；snippet 更适合展示
       snippet: String(r.summary || r.snippet || '').slice(0, 800),
       source: 'deepseek',
@@ -164,7 +165,91 @@ const serperSearch: SearchBackend = {
   },
 };
 
-export const allBackends: SearchBackend[] = [deepseekSearch, tavilySearch, serperSearch];
+/* ------------------------------------------------------------------ *
+ * 后端 4：Bing 网页结果（免 Key）
+ *
+ * 存在的意义：让「多后端融合」在没有第三方 Key 的机器上也是真的在融合，
+ * 而不是单源退化。
+ *
+ * 为什么不走 format=rss：实测 RSS 接口会退化成「导航式结果」
+ * （搜 "Node.js 22 release notes" 只返回 nodejs.org 首页、菜鸟教程这类泛结果），
+ * 而网页结果能正确命中具体文档页，与 DeepSeek 的语料重叠度也更高。
+ *
+ * 注意：Bing 的服务条款限制自动化抓取，本项目仅在课程作业范围内使用；
+ * 生产环境应换成官方付费 API 或 Tavily / Serper。
+ * ------------------------------------------------------------------ */
+
+function decodeEntities(raw: string): string {
+  return raw
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h: string) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function parseBingHtml(html: string): { title: string; url: string; snippet: string }[] {
+  const out: { title: string; url: string; snippet: string }[] = [];
+
+  for (const block of html.matchAll(/<li class="b_algo"[\s\S]*?<\/li>/g)) {
+    const chunk = block[0];
+
+    const heading = chunk.match(/<h2[^>]*>([\s\S]*?)<\/h2>/);
+    const anchor = heading?.[1]?.match(/href="(https?:\/\/[^"]+)"/);
+    if (!anchor) continue;
+
+    const title = decodeEntities((heading?.[1] ?? '').replace(/<[^>]+>/g, ''));
+    // caption 是摘要容器，text 节点零散，统一去标签后再清洗
+    const caption = chunk.match(/<p class="b_lineclamp[^"]*"[^>]*>([\s\S]*?)<\/p>/)
+      ?? chunk.match(/<div class="b_caption"[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/);
+    const snippet = decodeEntities((caption?.[1] ?? '').replace(/<[^>]+>/g, ''));
+
+    out.push({ title, url: anchor[1], snippet: snippet.slice(0, 500) });
+  }
+
+  return out;
+}
+
+const bingSearch: SearchBackend = {
+  name: 'bing',
+  available: () => config.enableBingSearch,
+  async search(query, count) {
+    const url =
+      `https://www.bing.com/search?q=${encodeURIComponent(query)}` +
+      `&count=${Math.min(count * 2, 30)}&setlang=zh-CN`;
+
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`Bing HTTP ${res.status}`);
+
+    const html = await res.text();
+    const parsed = parseBingHtml(html);
+    // 命中反爬 / 验证页时解析结果为空，明确报错而不是静默返回空数组
+    if (parsed.length === 0) throw new Error('Bing 结果解析为空（可能被反爬拦截）');
+
+    return parsed.slice(0, count).map((r, i) => ({ ...r, source: 'bing', rank: i + 1 }));
+  },
+};
+
+export const allBackends: SearchBackend[] = [
+  deepseekSearch,
+  bingSearch,
+  tavilySearch,
+  serperSearch,
+];
 
 /* ------------------------------------------------------------------ *
  * 融合：Reciprocal Rank Fusion (RRF)
@@ -217,7 +302,16 @@ export function fuse(lists: SearchHit[][], limit: number): FusedHit[] {
       fusedScore: Number(v.score.toFixed(5)),
       sources: [...v.sources],
     }))
-    .sort((a, b) => b.fusedScore - a.fusedScore || a.rank - b.rank)
+    .sort((a, b) => {
+      if (b.fusedScore !== a.fusedScore) return b.fusedScore - a.fusedScore;
+      // 同分时的 tie-break：先比后端自带的相关性分数（如 DeepSeek 的 rerank_score），
+      // 再比原始名次。否则「各源第 1 名」会完全同分，排序退化成按后端声明顺序，
+      // 容易让 Bing 的导航型首页压在语义检索结果前面。
+      const na = a.nativeScore ?? Number.NEGATIVE_INFINITY;
+      const nb = b.nativeScore ?? Number.NEGATIVE_INFINITY;
+      if (nb !== na) return nb - na;
+      return a.rank - b.rank;
+    })
     .slice(0, limit);
 }
 

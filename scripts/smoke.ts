@@ -2,7 +2,7 @@
  * 离线冒烟测试：不联网、不消耗 token，只验证两个核心算法。
  *   npx tsx scripts/smoke.ts
  */
-import { normalizeUrl, fuse } from '../src/search/fusion.js';
+import { normalizeUrl, fuse, parseBingHtml } from '../src/search/fusion.js';
 import { htmlToText } from '../src/tools/web-fetch.js';
 
 let failed = 0;
@@ -47,6 +47,35 @@ check('跨源重复项去重后剩 2 条', fused.length, 2);
 check('双源命中的 B 排第一', fused[0]?.url, 'https://b.com');
 check('B 的 sources 合并为两个', fused[0]?.sources, ['deepseek', 'tavily']);
 check('摘要取更长的一份', fused[0]?.snippet, '更长的摘要内容');
+
+console.log('\n--- 同分 tie-break ---');
+// 两个源各自第 1 名，RRF 分数完全相同；此时应先用后端自带相关性分数排序，
+// 否则会退化成「按后端声明顺序」，把导航型首页排到语义结果前面。
+const tie = fuse(
+  [
+    [{ title: '低分', url: 'https://low.com', snippet: 'x', source: 'a', rank: 1, nativeScore: 0.2 }],
+    [{ title: '高分', url: 'https://high.com', snippet: 'y', source: 'b', rank: 1, nativeScore: 2.9 }],
+  ],
+  5,
+);
+check('同分时 nativeScore 高者在前', tie[0]?.url, 'https://high.com');
+
+console.log('\n--- Bing 结果解析 ---');
+const bingHtml = [
+  '<ol id="b_results">',
+  '<li class="b_algo"><h2><a href="https://github.com/nodejs/node">GitHub - nodejs/node</a></h2>',
+  '<div class="b_caption"><p class="b_lineclamp4">Node.js JavaScript runtime &#183; 开源运行时</p></div></li>',
+  '<li class="b_algo"><h2><a href="https://nodejs.org/">Node.js &amp; npm</a></h2>',
+  '<div class="b_caption"><p class="b_lineclamp4">官网首页</p></div></li>',
+  '<li class="b_ans">这段不是自然结果，应被忽略</li>',
+  '</ol>',
+].join('');
+
+const bingItems = parseBingHtml(bingHtml);
+check('只解析 b_algo 块', bingItems.length, 2);
+check('标题去标签与实体解码', bingItems[1]?.title, 'Node.js & npm');
+check('摘要实体解码', bingItems[0]?.snippet, 'Node.js JavaScript runtime · 开源运行时');
+
 
 console.log('\n--- HTML 正文提取 ---');
 const html = [

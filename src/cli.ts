@@ -162,7 +162,7 @@ async function main(): Promise<void> {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.log(yellow(`  ✗ 请求失败：${message}`));
-      console.log(dim('    排查建议：检查 DEEPSEEK_API_KEY 是否有效、模型名是否正确（deepseek-v4-flash / deepseek-v4-pro）'));
+      console.log(dim('    排查建议：检查 DEEPSEEK_API_KEY 是否有效、模型名是否正确（deepseek-flash / deepseek-v4-pro）'));
     }
   }
 }
