@@ -35,6 +35,7 @@ function banner(model: string): void {
   console.log(dim(`  模型    ${model}`));
   console.log(dim(`  搜索源  ${backends.length ? backends.join(' + ') : '无（请配置搜索后端）'}`));
   console.log(dim(`  工具    ${registryNames().join(', ')}`));
+  console.log(dim(`  输出    ${config.stream ? '流式（逐字）' : '整包'}`));
   console.log(dim('  输入 /help 查看命令，/exit 退出'));
   console.log('');
 }
@@ -124,6 +125,11 @@ async function main(): Promise<void> {
 
     history.push({ role: 'user', content: input });
 
+    // 流式渲染时，正文已经在 onTextDelta 里逐字打完了，
+    // 用一个标记避免 onAssistant 再重复打印一遍。
+    let streamed = false;
+    let reasoningStarted = false;
+
     try {
       const result = await runAgent({
         client: client as any,
@@ -132,18 +138,40 @@ async function main(): Promise<void> {
         registry,
         ctx,
         maxSteps: config.maxSteps,
+        stream: config.stream,
         events: {
           onToolCall(name, args) {
             const preview = JSON.stringify(args);
             console.log(dim(`  ⚙ ${name} ${preview.length > 160 ? `${preview.slice(0, 160)}…` : preview}`));
           },
-          onToolResult(name, output) {
+          onToolResult(name, output, durationMs) {
             const firstLine = output.split('\n').find((l) => l.trim()) ?? '';
+            const took = durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`;
             console.log(
-              dim(`  ↳ ${name} 返回 ${output.length} 字符 | ${firstLine.slice(0, 100)}…`),
+              dim(`  ↳ ${name} 返回 ${output.length} 字符 · ${took} | ${firstLine.slice(0, 100)}…`),
             );
           },
+          onReasoningDelta(delta) {
+            if (!config.showReasoning) return;
+            if (!reasoningStarted) {
+              stdout.write(dim('\n  ⋯ '));
+              reasoningStarted = true;
+            }
+            stdout.write(dim(delta.replace(/\n/g, '\n  ')));
+          },
+          onTextDelta(delta) {
+            if (!streamed) {
+              stdout.write('\n\n');
+              streamed = true;
+            }
+            stdout.write(delta);
+          },
           onAssistant(text) {
+            // 流式已打完正文，这里只补一个换行
+            if (streamed) {
+              stdout.write('\n');
+              return;
+            }
             console.log('');
             console.log(text || dim('（模型没有给出文本内容）'));
           },

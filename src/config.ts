@@ -30,4 +30,9 @@ export const config = {
   maxSteps: int(process.env.MAX_STEPS, 8),
   searchCount: int(process.env.SEARCH_COUNT, 8),
   fetchMaxChars: int(process.env.FETCH_MAX_CHARS, 12000),
+
+  // 流式输出：逐 token 打印，观感与首字延迟都更好；关闭后退回整包返回
+  stream: flag(process.env.STREAM, true),
+  // 是否把模型的思维链（reasoning_content）打出来，默认只看正文
+  showReasoning: flag(process.env.SHOW_REASONING, false),
 } as const;

@@ -13,6 +13,7 @@
 - 调用 `web_search` 联网检索（**并发多个后端 + 跨源去重 + RRF 融合排序**）
 - 调用 `web_fetch` 抓取网页正文（**本地提取 + 官方 API 兜底**）
 - 多轮工具调用后给出带引用来源的回答
+- **SSE 流式输出**：正文逐字返回，首字延迟 1.8 s 左右，不用等整段生成完
 
 ## 2. 它不做什么
 
@@ -111,6 +112,8 @@ npm run build && npm start
 | `MAX_STEPS` | | `8` | 单轮最大模型调用次数 |
 | `SEARCH_COUNT` | | `8` | 默认返回结果条数 |
 | `FETCH_MAX_CHARS` | | `12000` | 抓取正文截断长度 |
+| `STREAM` | | `1` | 流式输出（`0` 关闭，退回整包返回） |
+| `SHOW_REASONING` | | `0` | 是否打印模型思维链（`reasoning_content`） |
 
 > 搜索后端是**可插拔**的：只配一个能跑，配三个就自动融合。
 > 只配 `DEEPSEEK_API_KEY` 时也有 2 个源（DeepSeek + Bing），融合链路不会退化成单源。
@@ -146,6 +149,21 @@ score(d) = Σ_i  1 / (K + rank_i(d))        K = 60
 3. **失败兜底**：本地拿到正文 < 200 字符（动态渲染、反爬、纯 JSON 页面）时，自动改走 DeepSeek 官方 `/v1/tools/fetch`
 4. **SSRF 防护**：拒绝 `localhost` / `127.` / `10.` / `192.168.` / `172.16-31.` / `169.254.` / `::1`
 
+### 7.3 流式输出与 tool_calls 分片重组
+
+流式模式下最难的不是把 `content` 打出来，而是**把 `tool_calls` 拼回完整**：
+
+- `id` 只在第一块出现
+- `function.name` 整段一次性下发
+- `function.arguments` 是一个 JSON 字符串，**被切成多块按 `index` 下发**
+
+如果不按 `index` 累加，拿到的就是一个残缺的 JSON，`JSON.parse` 直接失败，工具参数全丢。所以 `consumeStream()` 用 `index` 建立槽位，`arguments` 累加、`name` 覆盖写，最后还原成与非流式完全一致的消息结构回填给下一轮——否则第二轮模型看到的上下文是断的。
+
+另外两处细节：
+
+- `stream_options: { include_usage: true }`：用量只在最后一块返回，不加这个参数就拿不到 token 数
+- 网关兼容：个别中转会无视 `stream=true` 直接返回整包，代码里用 `Symbol.asyncIterator` 探测后走非流式分支，而不是崩掉
+
 ## 8. CLI 命令
 
 | 命令 | 作用 |
@@ -176,12 +194,15 @@ npm run typecheck
 | 双源检索耗时 | 约 0.8–1.6 s（DeepSeek 8 条 + Bing 8 条并行） |
 | 官方接口 | `/v1/tools/search`、`/v1/tools/fetch` 均返回 200 |
 | 可用模型 id | `deepseek-flash`（V4.1-Flash，1M 上下文）、`deepseek-v4-pro` |
+| 流式输出 | 单轮 217 个分片，首字 1.8 s、收尾 3.6 s，跨度 1.8 s（确认非整包返回） |
+| 流式 + 工具调用 | 一次任务内 4 轮、7 次工具调用，参数全部解析正确 |
 
-> 踩坑记录：模型 id 写成 `deepseek-v4-flash` 会直接报错，官方只认 `deepseek-flash`。
+> 踩坑记录 1：模型 id 写成 `deepseek-v4-flash` 会直接报错，官方只认 `deepseek-flash`。
+> 踩坑记录 2：流式下 `tool_calls.function.arguments` 是分片 JSON，不累加就会解析失败。
 
 ## 10. Roadmap
 
-- [ ] 流式输出（SSE）
+- [x] 流式输出（SSE）
 - [ ] 工具调用并行化（同一轮多个 tool_call 并发执行）
 - [ ] 搜索结果缓存（同一 query 不重复计费）
 - [ ] 更多后端（Brave / 自建 SearXNG）

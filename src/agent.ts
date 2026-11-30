@@ -27,8 +27,12 @@ export interface ChatClient {
 
 export interface AgentEvents {
   onAssistant?(text: string): void;
+  /** 流式文本增量（逐 token 到达），开启 stream 后才会触发 */
+  onTextDelta?(delta: string): void;
+  /** 流式思维链增量（DeepSeek 的 reasoning_content），仅在模型支持时触发 */
+  onReasoningDelta?(delta: string): void;
   onToolCall?(name: string, args: Record<string, unknown>): void;
-  onToolResult?(name: string, output: string): void;
+  onToolResult?(name: string, output: string, durationMs: number): void;
   onUsage?(totalTokens: number): void;
 }
 
@@ -39,6 +43,8 @@ export interface RunOptions {
   registry: ToolRegistry;
   ctx: ToolContext;
   maxSteps: number;
+  /** 是否用 SSE 流式获取回答，默认走非流式 */
+  stream?: boolean;
   events?: AgentEvents;
 }
 
@@ -48,6 +54,72 @@ export interface RunResult {
   totalTokens: number;
   /** true 表示达到 maxSteps 仍未给出最终回答 */
   hitStepLimit: boolean;
+}
+
+/* ------------------------------------------------------------------ *
+ * 流式响应聚合
+ *
+ * stream=true 时，content 与 reasoning_content 是逐块到达的，
+ * tool_calls 更是按 index 切片下发（id 在第一块、参数分多块）。
+ * 这里负责把碎片拼回一条完整的 assistant 消息——拼不回去，
+ * 下一轮回填给模型的上下文就是残缺的。
+ * ------------------------------------------------------------------ */
+
+interface StreamAccumulator {
+  content: string;
+  reasoning: string;
+  toolCalls: ToolCall[];
+  usageTokens: number;
+}
+
+async function consumeStream(
+  stream: AsyncIterable<any>,
+  events?: AgentEvents,
+): Promise<StreamAccumulator> {
+  let content = '';
+  let reasoning = '';
+  let usageTokens = 0;
+  const slots: { id: string; name: string; args: string }[] = [];
+
+  for await (const chunk of stream) {
+    // 用量只出现在最后一块（前提是请求里带了 stream_options.include_usage）
+    const usage = chunk?.usage;
+    if (usage && typeof usage.total_tokens === 'number') usageTokens = usage.total_tokens;
+
+    const delta = chunk?.choices?.[0]?.delta;
+    if (!delta) continue;
+
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+      reasoning += delta.reasoning_content;
+      events?.onReasoningDelta?.(delta.reasoning_content);
+    }
+
+    if (typeof delta.content === 'string' && delta.content) {
+      content += delta.content;
+      events?.onTextDelta?.(delta.content);
+    }
+
+    for (const part of delta.tool_calls ?? []) {
+      const index = Number.isFinite(part?.index) ? Number(part.index) : 0;
+      while (slots.length <= index) slots.push({ id: '', name: '', args: '' });
+      const slot = slots[index]!;
+      if (part?.id) slot.id = part.id;
+      // name 整段一次性下发，覆盖写可避免某些网关重复下发的拼接错误
+      if (part?.function?.name) slot.name = part.function.name;
+      // arguments 是分片下发的 JSON 字符串，必须累加
+      if (part?.function?.arguments) slot.args += part.function.arguments;
+    }
+  }
+
+  const toolCalls: ToolCall[] = slots
+    .filter((s) => s.name)
+    .map((s, i) => ({
+      id: s.id || `call_stream_${i}_${Date.now()}`,
+      type: 'function' as const,
+      function: { name: s.name, arguments: s.args || '{}' },
+    }));
+
+  return { content, reasoning, toolCalls, usageTokens };
 }
 
 /* ------------------------------------------------------------------ *
@@ -63,7 +135,7 @@ export interface RunResult {
  * ------------------------------------------------------------------ */
 
 export async function runAgent(options: RunOptions): Promise<RunResult> {
-  const { client, model, messages, registry, ctx, maxSteps, events } = options;
+  const { client, model, messages, registry, ctx, maxSteps, stream = false, events } = options;
 
   let steps = 0;
   let toolCalls = 0;
@@ -72,26 +144,50 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
   while (steps < maxSteps) {
     steps += 1;
 
-    const response = await client.chat.completions.create({
+    const body: Record<string, unknown> = {
       model,
       messages,
       tools: registry.schema(),
       tool_choice: 'auto',
       temperature: 0.3,
-    });
+    };
 
-    totalTokens += Number(response?.usage?.total_tokens ?? 0);
+    let message: { content?: string | null; tool_calls?: ToolCall[] } | undefined;
+    let stepTokens = 0;
 
-    const message = response?.choices?.[0]?.message;
+    if (stream) {
+      const response = await client.chat.completions.create({
+        ...body,
+        stream: true,
+        stream_options: { include_usage: true },
+      });
+
+      // 个别网关会无视 stream=true 直接返回整包，这里做兼容而不是崩掉
+      if (response && typeof (response as any)[Symbol.asyncIterator] === 'function') {
+        const agg = await consumeStream(response as AsyncIterable<any>, events);
+        stepTokens = agg.usageTokens;
+        message = { content: agg.content, tool_calls: agg.toolCalls };
+      } else {
+        stepTokens = Number(response?.usage?.total_tokens ?? 0);
+        message = response?.choices?.[0]?.message;
+      }
+    } else {
+      const response = await client.chat.completions.create(body);
+      stepTokens = Number(response?.usage?.total_tokens ?? 0);
+      message = response?.choices?.[0]?.message;
+    }
+
     if (!message) throw new Error('模型返回为空');
 
-    messages.push({
-      role: 'assistant',
-      content: message.content ?? '',
-      tool_calls: message.tool_calls,
-    });
+    totalTokens += stepTokens;
 
     const calls: ToolCall[] = message.tool_calls ?? [];
+
+    messages.push(
+      calls.length > 0
+        ? { role: 'assistant', content: message.content ?? '', tool_calls: calls }
+        : { role: 'assistant', content: message.content ?? '' },
+    );
 
     if (calls.length === 0) {
       events?.onAssistant?.((message.content ?? '').trim());
@@ -114,6 +210,7 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
 
       const tool = registry.get(name);
       let output: string;
+      const startedAt = Date.now();
 
       if (!tool) {
         output = `错误：不存在名为 ${name} 的工具。可用工具：${registry.all().map((t) => t.name).join(', ')}`;
@@ -125,7 +222,7 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
         }
       }
 
-      events?.onToolResult?.(name, output);
+      events?.onToolResult?.(name, output, Date.now() - startedAt);
 
       messages.push({ role: 'tool', tool_call_id: call.id, content: output });
     }
