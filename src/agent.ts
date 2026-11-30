@@ -1,5 +1,10 @@
 import type { ToolContext, ToolRegistry } from './tools/registry.js';
 
+/** 达到步数上限时的收尾提示：禁止再调工具，只做归纳 */
+const FINALIZE_HINT =
+  '已达到本次允许的工具调用上限。请立即停止调用工具，仅基于上面已经获得的信息给出最终回答；' +
+  '信息不足的地方直接说明「未能确认」，不要编造。';
+
 /* ------------------------------------------------------------------ *
  * 消息与工具调用（只声明用得到的字段，避免和 SDK 类型强耦合）
  * ------------------------------------------------------------------ */
@@ -45,6 +50,8 @@ export interface RunOptions {
   maxSteps: number;
   /** 是否用 SSE 流式获取回答，默认走非流式 */
   stream?: boolean;
+  /** 撞到 maxSteps 时是否强制收尾出一版答案，默认 true */
+  finalizeOnLimit?: boolean;
   events?: AgentEvents;
 }
 
@@ -135,25 +142,26 @@ async function consumeStream(
  * ------------------------------------------------------------------ */
 
 export async function runAgent(options: RunOptions): Promise<RunResult> {
-  const { client, model, messages, registry, ctx, maxSteps, stream = false, events } = options;
+  const {
+    client,
+    model,
+    messages,
+    registry,
+    ctx,
+    maxSteps,
+    stream = false,
+    finalizeOnLimit = true,
+    events,
+  } = options;
 
   let steps = 0;
   let toolCalls = 0;
   let totalTokens = 0;
 
-  while (steps < maxSteps) {
-    steps += 1;
-
-    const body: Record<string, unknown> = {
-      model,
-      messages,
-      tools: registry.schema(),
-      tool_choice: 'auto',
-      temperature: 0.3,
-    };
-
+  /** 一次模型请求，自动处理流式 / 非流式差异 */
+  const callModel = async (body: Record<string, unknown>) => {
     let message: { content?: string | null; tool_calls?: ToolCall[] } | undefined;
-    let stepTokens = 0;
+    let tokens = 0;
 
     if (stream) {
       const response = await client.chat.completions.create({
@@ -165,21 +173,34 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
       // 个别网关会无视 stream=true 直接返回整包，这里做兼容而不是崩掉
       if (response && typeof (response as any)[Symbol.asyncIterator] === 'function') {
         const agg = await consumeStream(response as AsyncIterable<any>, events);
-        stepTokens = agg.usageTokens;
+        tokens = agg.usageTokens;
         message = { content: agg.content, tool_calls: agg.toolCalls };
       } else {
-        stepTokens = Number(response?.usage?.total_tokens ?? 0);
+        tokens = Number(response?.usage?.total_tokens ?? 0);
         message = response?.choices?.[0]?.message;
       }
     } else {
       const response = await client.chat.completions.create(body);
-      stepTokens = Number(response?.usage?.total_tokens ?? 0);
+      tokens = Number(response?.usage?.total_tokens ?? 0);
       message = response?.choices?.[0]?.message;
     }
 
     if (!message) throw new Error('模型返回为空');
+    return { message, tokens };
+  };
 
-    totalTokens += stepTokens;
+  while (steps < maxSteps) {
+    steps += 1;
+
+    const { message, tokens } = await callModel({
+      model,
+      messages,
+      tools: registry.schema(),
+      tool_choice: 'auto',
+      temperature: 0.3,
+    });
+
+    totalTokens += tokens;
 
     const calls: ToolCall[] = message.tool_calls ?? [];
 
@@ -225,6 +246,23 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
       events?.onToolResult?.(name, output, Date.now() - startedAt);
 
       messages.push({ role: 'tool', tool_call_id: call.id, content: output });
+    }
+  }
+
+  // 撞到步数上限时不要空手而归。
+  // 实测模型很容易连续抓七八个页面把预算烧光却一个字都没答，
+  // 因此这里追加一条「别再调工具」的提示，用不带 tools 的请求逼它基于已有信息收尾。
+  if (finalizeOnLimit) {
+    try {
+      const { message, tokens } = await callModel({
+        model,
+        messages: [...messages, { role: 'user', content: FINALIZE_HINT }],
+        temperature: 0.3,
+      });
+      totalTokens += tokens;
+      events?.onAssistant?.((message.content ?? '').trim());
+    } catch {
+      // 收尾失败不影响前面已执行的结果，由调用方按 hitStepLimit 提示
     }
   }
 

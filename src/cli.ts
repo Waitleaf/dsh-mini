@@ -185,7 +185,11 @@ async function main(): Promise<void> {
       );
 
       if (result.hitStepLimit) {
-        console.log(yellow(`  ⚠ 已达到最大步数 ${config.maxSteps}，任务可能未完成`));
+        console.log(
+          yellow(
+            `  ⚠ 已用完 ${config.maxSteps} 轮工具预算，以上为强制收尾的归纳结果（可能不完整）`,
+          ),
+        );
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
