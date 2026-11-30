@@ -325,9 +325,17 @@ export function fuse(lists: SearchHit[][], limit: number): FusedHit[] {
   const acc = new Map<string, { hit: SearchHit; score: number; sources: Set<string> }>();
 
   for (const list of lists) {
+    // 同一后端内部先去重：RRF 的语义是「每个后端对一个文档投一票」。
+    // 若某个源返回了同一文章的多个链接变体（tracking 参数不同、镜像页等），
+    // 归一化后会撞到同一个 key。不去重的话分数会被重复累加，
+    // 一条原本 rank 5 的结果可能被顶到第 1 位，而 sources 因为 Set 去重看不出异常。
+    const seenInList = new Set<string>();
+
     list.forEach((hit, index) => {
       const key = normalizeUrl(hit.url) || hit.title.trim().toLowerCase();
       if (!key) return;
+      if (seenInList.has(key)) return;
+      seenInList.add(key);
 
       const rank = hit.rank > 0 ? hit.rank : index + 1;
       const contribution = 1 / (RRF_K + rank);

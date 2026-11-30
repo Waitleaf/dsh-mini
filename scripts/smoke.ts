@@ -60,6 +60,21 @@ const tie = fuse(
 );
 check('同分时 nativeScore 高者在前', tie[0]?.url, 'https://high.com');
 
+console.log('\n--- 同源重复不重复计分 ---');
+// 同一个后端返回同一文章的两个链接变体时，归一化会撞到同一个 key。
+// 若重复累加分数，一条 rank 2 的结果就能盖过各源真正的第 1 名。
+const dup = fuse(
+  [
+    [
+      { title: 'A', url: 'https://a.com', snippet: 'x', source: 'tavily', rank: 1 },
+      { title: 'A 变体', url: 'https://a.com/?utm_source=y', snippet: 'xx', source: 'tavily', rank: 2 },
+    ],
+  ],
+  5,
+);
+check('同源重复链接合并为 1 条', dup.length, 1);
+check('同源重复只按第一次名次计分', dup[0]?.fusedScore, Number((1 / 61).toFixed(5)));
+
 console.log('\n--- Bing 跳转链接解包 ---');
 // Bing 的自然结果 href 多为 /ck/a?...&u=a1<base64url> 形式。
 // 不解包会导致跨源 URL 永远对不上，融合整体失效。
