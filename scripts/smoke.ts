@@ -2,7 +2,7 @@
  * 离线冒烟测试：不联网、不消耗 token，只验证两个核心算法。
  *   npx tsx scripts/smoke.ts
  */
-import { normalizeUrl, fuse, parseBingHtml } from '../src/search/fusion.js';
+import { normalizeUrl, fuse, parseBingHtml, unwrapBingUrl } from '../src/search/fusion.js';
 import { htmlToText } from '../src/tools/web-fetch.js';
 
 let failed = 0;
@@ -60,12 +60,29 @@ const tie = fuse(
 );
 check('同分时 nativeScore 高者在前', tie[0]?.url, 'https://high.com');
 
+console.log('\n--- Bing 跳转链接解包 ---');
+// Bing 的自然结果 href 多为 /ck/a?...&u=a1<base64url> 形式。
+// 不解包会导致跨源 URL 永远对不上，融合整体失效。
+check(
+  '解出 a1 + base64url 中的真实地址',
+  unwrapBingUrl(
+    'https://www.bing.com/ck/a?!&&amp;p=1ea2&u=a1aHR0cHM6Ly93d3cuZGVlcHNlZWsuY29tLw&amp;ntb=1',
+  ),
+  'https://www.deepseek.com/',
+);
+check('非跳转链接原样返回', unwrapBingUrl('https://nodejs.org/'), 'https://nodejs.org/');
+check(
+  '无法解包时回退原链接',
+  unwrapBingUrl('https://www.bing.com/ck/a?!&&p=x&ntb=1'),
+  'https://www.bing.com/ck/a?!&&p=x&ntb=1',
+);
+
 console.log('\n--- Bing 结果解析 ---');
 const bingHtml = [
   '<ol id="b_results">',
   '<li class="b_algo"><h2><a href="https://github.com/nodejs/node">GitHub - nodejs/node</a></h2>',
   '<div class="b_caption"><p class="b_lineclamp4">Node.js JavaScript runtime &#183; 开源运行时</p></div></li>',
-  '<li class="b_algo"><h2><a href="https://nodejs.org/">Node.js &amp; npm</a></h2>',
+  '<li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=x&amp;u=a1aHR0cHM6Ly9ub2RlanMub3JnLw&amp;ntb=1">Node.js &amp; npm</a></h2>',
   '<div class="b_caption"><p class="b_lineclamp4">官网首页</p></div></li>',
   '<li class="b_ans">这段不是自然结果，应被忽略</li>',
   '</ol>',
@@ -75,6 +92,7 @@ const bingItems = parseBingHtml(bingHtml);
 check('只解析 b_algo 块', bingItems.length, 2);
 check('标题去标签与实体解码', bingItems[1]?.title, 'Node.js & npm');
 check('摘要实体解码', bingItems[0]?.snippet, 'Node.js JavaScript runtime · 开源运行时');
+check('解析时自动解开跳转链接', bingItems[1]?.url, 'https://nodejs.org/');
 
 
 console.log('\n--- HTML 正文提取 ---');

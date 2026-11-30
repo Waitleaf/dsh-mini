@@ -208,6 +208,7 @@ npm run typecheck
 
 > 踩坑记录 1：模型 id 写成 `deepseek-v4-flash` 会直接报错，官方只认 `deepseek-flash`。
 > 踩坑记录 2：流式下 `tool_calls.function.arguments` 是分片 JSON，不累加就会解析失败。
+> 踩坑记录 3：Bing 自然结果的 `href` 大量是 `https://www.bing.com/ck/a?...&u=a1<base64url>` 跳转包装。不解除包装，同一目标页在 DeepSeek 源里是真实 URL、在 Bing 源里是 bing.com 链接，归一化后永远对不上——跨源去重与融合会整体失效，`web_fetch` 也只会抓到跳转页。现在解析时会解出 `u` 参数里的 base64url 到明文地址，解不出则回退原链接。
 
 ## 10. Roadmap
 

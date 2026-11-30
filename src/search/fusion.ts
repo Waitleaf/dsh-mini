@@ -188,10 +188,65 @@ function decodeEntities(raw: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&nbsp;/g, ' ')
+    .replace(/&nbsp;|&ensp;|&emsp;/g, ' ')
+    .replace(/&middot;/g, '·')
+    .replace(/&mdash;/g, '—')
+    .replace(/&ndash;/g, '–')
+    .replace(/&hellip;/g, '…')
+    .replace(/&ldquo;/g, '“')
+    .replace(/&rdquo;/g, '”')
+    .replace(/&lsquo;/g, '‘')
+    .replace(/&rsquo;/g, '’')
     .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function decodeBase64Url(input: string): string | null {
+  try {
+    const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    // 任意 URL 都可能含非 ASCII 字符，按 UTF-8 解码而不是逐字符拼接
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 解开 Bing 的跳转包装链接。
+ *
+ * Bing 网页结果里大量 href 是这种形式：
+ *   https://www.bing.com/ck/a?!&&p=<hash>&u=a1<base64url>&ntb=1
+ * 真实目标地址藏在 u 参数里，a1 前缀之后是 base64url 编码。
+ *
+ * 为什么必须解：同一目标页在 DeepSeek 源里是真实 URL、在 Bing 源里是 bing.com 链接，
+ * 归一化后永远对不上 —— 跨源去重与融合会整体失效，web_fetch 也只会抓到跳转页。
+ */
+export function unwrapBingUrl(raw: string): string {
+  // href 处于 HTML 属性中，& 被转义成 &amp;，先还原否则参数分割出错
+  const url = raw.replace(/&amp;/g, '&').trim();
+  if (!/^https?:\/\/(www\.)?bing\.com\/ck\/a\b/i.test(url)) return url;
+
+  const u = url.match(/[?&]u=([^&#]+)/)?.[1];
+  if (!u) return url;
+
+  if (u.startsWith('a1')) {
+    const decoded = decodeBase64Url(u.slice(2));
+    if (decoded && /^https?:\/\//i.test(decoded)) return decoded;
+  }
+
+  // 少数情况下 u 是百分号编码的明文地址
+  try {
+    const decoded = decodeURIComponent(u);
+    if (/^https?:\/\//i.test(decoded)) return decoded;
+  } catch {
+    /* 编码异常则放弃，回退原链接 */
+  }
+
+  return url;
 }
 
 export function parseBingHtml(html: string): { title: string; url: string; snippet: string }[] {
@@ -210,7 +265,7 @@ export function parseBingHtml(html: string): { title: string; url: string; snipp
       ?? chunk.match(/<div class="b_caption"[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/);
     const snippet = decodeEntities((caption?.[1] ?? '').replace(/<[^>]+>/g, ''));
 
-    out.push({ title, url: anchor[1], snippet: snippet.slice(0, 500) });
+    out.push({ title, url: unwrapBingUrl(anchor[1]), snippet: snippet.slice(0, 500) });
   }
 
   return out;
