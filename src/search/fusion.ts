@@ -55,6 +55,20 @@ export function normalizeUrl(raw: string): string {
   }
 }
 
+/**
+ * 去重用的 URL 键。
+ *
+ * 在 normalizeUrl 基础上再抹平两种纯展示差异：
+ *   1. http / https 混用——同一篇文章在不同源里协议可能不同
+ *   2. `www.` 前缀——Bing 常给 `www.deepseek.com`，其他源给 `deepseek.com`
+ *
+ * 不抹平的话，同一个页面会被判成两条结果，跨源重叠被人为抹掉，
+ * 融合就永远不会生效。返回值只用于比较相等，不用于展示。
+ */
+export function urlKey(raw: string): string {
+  return normalizeUrl(raw).replace(/^https?:\/\//, '').replace(/^www\./, '');
+}
+
 /* ------------------------------------------------------------------ *
  * 后端 1：DeepSeek 官方 Search API
  * ------------------------------------------------------------------ */
@@ -332,7 +346,7 @@ export function fuse(lists: SearchHit[][], limit: number): FusedHit[] {
     const seenInList = new Set<string>();
 
     list.forEach((hit, index) => {
-      const key = normalizeUrl(hit.url) || hit.title.trim().toLowerCase();
+      const key = urlKey(hit.url) || hit.title.trim().toLowerCase();
       if (!key) return;
       if (seenInList.has(key)) return;
       seenInList.add(key);

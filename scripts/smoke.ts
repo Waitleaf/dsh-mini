@@ -2,7 +2,7 @@
  * 离线冒烟测试：不联网、不消耗 token，只验证两个核心算法。
  *   npx tsx scripts/smoke.ts
  */
-import { normalizeUrl, fuse, parseBingHtml, unwrapBingUrl } from '../src/search/fusion.js';
+import { normalizeUrl, urlKey, fuse, parseBingHtml, unwrapBingUrl } from '../src/search/fusion.js';
 import { htmlToText } from '../src/tools/web-fetch.js';
 
 let failed = 0;
@@ -28,6 +28,12 @@ check(
   normalizeUrl('https://example.com/article/'),
   'https://example.com/article',
 );
+
+console.log('\n--- 去重键抹平协议与 www ---');
+check('http 与 https 视为同一页', urlKey('http://a.com/x'), urlKey('https://a.com/x'));
+check('www 与裸域视为同一页', urlKey('https://www.a.com/x'), urlKey('https://a.com/x'));
+check('不同路径仍然区分', urlKey('https://a.com/x') === urlKey('https://a.com/y'), false);
+check('不同域名仍然区分', urlKey('https://a.com/x') === urlKey('https://b.com/x'), false);
 
 console.log('\n--- RRF 融合 ---');
 const fused = fuse(
