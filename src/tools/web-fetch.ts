@@ -122,7 +122,10 @@ async function deepseekFetch(url: string): Promise<{ title: string; text: string
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ url }),
-    signal: AbortSignal.timeout(30000),
+    // 8 秒而不是 30 秒：这是交互式链路里的兜底，不是离线批处理。
+    // 服务端抓取通常 2-4 秒返回；等 30 秒会让一次演示或一轮对话明显卡顿，
+    // 收益也不大——真抓不到的站点等多久都抓不到。
+    signal: AbortSignal.timeout(8000),
   });
 
   if (!res.ok) throw new Error(`DeepSeek Fetch HTTP ${res.status}`);

@@ -2,7 +2,7 @@
  * 离线冒烟测试：不联网、不消耗 token，只验证两个核心算法。
  *   npx tsx scripts/smoke.ts
  */
-import { normalizeUrl, urlKey, fuse, parseBingHtml, unwrapBingUrl } from '../src/search/fusion.js';
+import { normalizeUrl, urlKey, canonicalKey, fuse, parseBingHtml, unwrapBingUrl, relevantTo } from '../src/search/fusion.js';
 import { htmlToText } from '../src/tools/web-fetch.js';
 
 let failed = 0;
@@ -80,6 +80,62 @@ const dup = fuse(
 );
 check('同源重复链接合并为 1 条', dup.length, 1);
 check('同源重复只按第一次名次计分', dup[0]?.fusedScore, Number((1 / 61).toFixed(5)));
+
+console.log('\n--- 多语言镜像折叠 ---');
+// 语义检索后端常把同一篇文档的各国语言版本一起返回，URL 各不相同但正文是同一篇。
+// 不折叠的话，一次搜索的前几名会被同一篇文章的多种语言占满。
+const esUrl = 'https://openai.com/es-ES/index/gpt-5-1-for-developers/';
+const ptUrl = 'https://openai.com/pt-BR/index/gpt-5-1-for-developers/';
+const zhUrl = 'https://openai.com/zh-CN/index/gpt-5-1-for-developers/';
+const mainUrl = 'https://openai.com/index/gpt-5-1-for-developers/';
+
+check('原文版本与西语版本折叠到同一个键', canonicalKey(mainUrl) === canonicalKey(esUrl), true);
+check('西语与葡语版本折叠到同一个键', canonicalKey(esUrl) === canonicalKey(ptUrl), true);
+check('但它们的原始 URL 并不相同', urlKey(esUrl) === urlKey(ptUrl), false);
+check('不同文章不会被折叠', canonicalKey(esUrl) === canonicalKey('https://openai.com/es-ES/index/sora/'), false);
+// 语言段不一定在第一段：阿里云文档是 /help/<lang>/...，微软是 /<lang>/<lang>/...
+check(
+  '语言段在第二段时同样折叠',
+  canonicalKey('https://www.alibabacloud.com/help/zh/model-studio/x') ===
+    canonicalKey('https://www.alibabacloud.com/help/es/model-studio/x'),
+  true,
+);
+check(
+  '语言首页不会被折叠成根路径',
+  canonicalKey('https://a.com/zh/') === urlKey('https://a.com/zh/'),
+  true,
+);
+
+const multiLang = fuse(
+  [
+    [{ title: 'Presentamos GPT-5.1', url: esUrl, snippet: 'es', source: 'deepseek', rank: 1 }],
+    [
+      { title: 'Apresentamos o GPT-5.1', url: ptUrl, snippet: 'pt', source: 'tavily', rank: 1 },
+      { title: 'GPT-5.1 面向开发者发布', url: zhUrl, snippet: 'zh', source: 'tavily', rank: 2 },
+    ],
+  ],
+  10,
+);
+check('三种语言版本合并为 1 条结果', multiLang.length, 1);
+check('合并后记录两个来源', multiLang[0]?.sources, ['deepseek', 'tavily']);
+check('代表版本选中中文页', multiLang[0]?.url, zhUrl);
+
+console.log('\n--- Bing 结果相关性护栏 ---');
+// 实测同一查询在不同出口 IP 下，Bing 可能返回整屏跑题结果（如搜 DeepSeek 给 ChatGPT 发票）。
+// 这类结果会被原样融进列表，必须在进入融合前丢掉。
+check(
+  '跑题结果被判为不相关',
+  relevantTo('DeepSeek V4.1 上下文长度是多少', '查找 ChatGPT 历史发票 - OpenAI Help Center'),
+  false,
+);
+check(
+  '含查询关键词的结果判为相关',
+  relevantTo('DeepSeek V4.1 上下文长度是多少', 'DeepSeek | Into the Unknown'),
+  true,
+);
+check('中文按 2-gram 命中即算相关', relevantTo('上下文长度', '这是一篇讲上下文的文章'), true);
+check('英文关键词大小写不敏感', relevantTo('TypeScript 5.8', 'typescript release notes'), true);
+check('查询没有可用关键词时不拦截', relevantTo('???', '任意内容'), true);
 
 console.log('\n--- Bing 跳转链接解包 ---');
 // Bing 的自然结果 href 多为 /ck/a?...&u=a1<base64url> 形式。

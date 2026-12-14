@@ -9,11 +9,14 @@
   },
   "scripts": {
     "dev": "tsx src/cli.ts",
+    "demo": "tsx scripts/demo.ts",
     "live": "tsx scripts/live.ts",
     "smoke": "tsx scripts/smoke.ts",
     "build": "tsc -p tsconfig.json",
-    "start": "node dist/cli.js",
-    "typecheck": "tsc --noEmit"
+    "start": "npm run build && node dist/cli.js",
+    "typecheck": "tsc --noEmit",
+    "start:built": "node dist/cli.js",
+    "pack": "bash scripts/pack.sh"
   },
   "dependencies": {
     "dotenv": "^16.0.0",

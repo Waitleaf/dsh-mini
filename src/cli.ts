@@ -8,16 +8,17 @@ import { webSearch } from './tools/web-search.js';
 import { webFetch } from './tools/web-fetch.js';
 import { allBackends } from './search/fusion.js';
 
-/* ------------------------------------------------------------------ *
- * 终端着色（不引依赖，省一个包）
- * ------------------------------------------------------------------ */
-
-const paint = (code: string) => (s: string) => `\x1b[${code}m${s}\x1b[0m`;
-const dim = paint('2');
-const cyan = paint('36');
-const green = paint('32');
-const yellow = paint('33');
-const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
+import {
+  banner,
+  promptMark,
+  statusLine,
+  toolCallLine,
+  toolResultLine,
+  dim,
+  bold,
+  cyan,
+  yellow,
+} from './ui.js';
 
 const SYSTEM_PROMPT = `你是一个具备联网能力的检索型助手。
 
@@ -27,18 +28,6 @@ const SYSTEM_PROMPT = `你是一个具备联网能力的检索型助手。
 3. 回答末尾用「来源：」列出实际引用过的 URL，不要编造链接。
 4. 检索不到或结果不相关时，直接说明「未能检索到可靠信息」，不要猜测。
 5. 使用中文回答，先给结论，再给依据，保持简洁。`;
-
-function banner(model: string): void {
-  const backends = allBackends.filter((b) => b.available()).map((b) => b.name);
-  console.log('');
-  console.log(bold('  dsh-mini') + dim('  · 最小形态 agent（架构参考 deepseek-harness）'));
-  console.log(dim(`  模型    ${model}`));
-  console.log(dim(`  搜索源  ${backends.length ? backends.join(' + ') : '无（请配置搜索后端）'}`));
-  console.log(dim(`  工具    ${registryNames().join(', ')}`));
-  console.log(dim(`  输出    ${config.stream ? '流式（逐字）' : '整包'}`));
-  console.log(dim('  输入 /help 查看命令，/exit 退出'));
-  console.log('');
-}
 
 let registryRef: ToolRegistry;
 
@@ -61,7 +50,12 @@ async function main(): Promise<void> {
   let model = config.model;
   const history: ChatMessage[] = [{ role: 'system', content: SYSTEM_PROMPT }];
 
-  banner(model);
+  banner({
+    model,
+    backends: allBackends.filter((b) => b.available()).map((b) => b.name),
+    tools: registryNames(),
+    stream: config.stream,
+  });
 
   const rl = readline.createInterface({ input: stdin, output: stdout });
 
@@ -75,7 +69,7 @@ async function main(): Promise<void> {
   for (;;) {
     let input = '';
     try {
-      input = (await rl.question(green('\n› '))).trim();
+      input = (await rl.question(`\n${promptMark()}`)).trim();
     } catch {
       shutdown();
       return;
@@ -91,13 +85,17 @@ async function main(): Promise<void> {
           shutdown();
           return;
         case '/help':
-          console.log(dim(`
-  /help            显示帮助
-  /tools           列出已注册工具
-  /model <name>    切换模型（当前 ${model}）
-  /clear           清空对话并重置上下文
-  /exit            退出
-`));
+          console.log('');
+          for (const [cmd, desc] of [
+            ['/help', '显示帮助'],
+            ['/tools', '列出已注册工具'],
+            ['/model <name>', `切换模型（当前 ${model}）`],
+            ['/clear', '清空对话并重置上下文'],
+            ['/exit', '退出'],
+          ]) {
+            console.log(`  ${cyan(cmd.padEnd(14))} ${dim(desc)}`);
+          }
+          console.log('');
           continue;
         case '/tools':
           for (const t of registry.all()) {
@@ -142,14 +140,12 @@ async function main(): Promise<void> {
         events: {
           onToolCall(name, args) {
             const preview = JSON.stringify(args);
-            console.log(dim(`  ⚙ ${name} ${preview.length > 160 ? `${preview.slice(0, 160)}…` : preview}`));
+            console.log(toolCallLine(name, preview.length > 160 ? `${preview.slice(0, 160)}…` : preview));
           },
           onToolResult(name, output, durationMs) {
             const firstLine = output.split('\n').find((l) => l.trim()) ?? '';
             const took = durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`;
-            console.log(
-              dim(`  ↳ ${name} 返回 ${output.length} 字符 · ${took} | ${firstLine.slice(0, 100)}…`),
-            );
+            console.log(toolResultLine(name, output.length, took, `${firstLine.slice(0, 90)}…`));
           },
           onReasoningDelta(delta) {
             if (!config.showReasoning) return;
@@ -178,9 +174,10 @@ async function main(): Promise<void> {
         },
       });
 
+      console.log('');
       console.log(
-        dim(
-          `\n  完成：${result.steps} 轮 · ${result.toolCalls} 次工具调用 · ${result.totalTokens} tokens`,
+        statusLine(
+          `完成：${result.steps} 轮 · ${result.toolCalls} 次工具调用 · ${result.totalTokens} tokens`,
         ),
       );
 

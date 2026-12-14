@@ -35,7 +35,36 @@ export interface SearchBackend {
  * URL 归一化：融合去重的基础
  * ------------------------------------------------------------------ */
 
-const TRACKING_PARAMS = /^(utm_|ref$|ref_|spm$|from$|share_|fbclid$|gclid$)/i;
+const TRACKING_PARAMS = /^(utm_|ref$|ref_|spm$|from$|share_|fbclid$|gclid$|wt\.)/i;
+
+/**
+ * 只影响展示、不影响内容的查询参数。
+ * 典型的如微软文档的 `?azure-portal=true&pivots=azure-openai`：
+ * 同一个页面带不带这些参数，正文完全一样，不去掉就会被当成两条结果。
+ */
+const DISPLAY_PARAMS = /^(azure-portal|pivots|view|tabs|hl|sl|lang|locale|source|from_source)$/i;
+
+/**
+ * 常见的「语言/地区」路径段。
+ *
+ * 语义检索后端很喜欢返回同一篇文章的各个语言版本：
+ *   openai.com/es-ES/index/gpt-5-1-for-developers/
+ *   openai.com/pt-BR/index/gpt-5-1-for-developers/
+ *   openai.com/ko-KR/index/gpt-5-1-for-developers/
+ * 三条 URL 不同、正文是同一篇的翻译。不识别它们，一次搜索的前 3 名会被
+ * 同一篇文档的三个语种占满，既浪费上下文，也让「多源命中」永远统计不出来。
+ *
+ * 只在**路径第一段**上匹配，降低误伤（例如 /it/xxx 这种真实目录）。
+ */
+const LOCALE_SEGMENTS = new Set([
+  'en', 'zh', 'tw', 'tc', 'sc', 'cn', 'ja', 'jp', 'ko', 'kr',
+  'es', 'pt', 'fr', 'de', 'ru', 'it', 'nl', 'tr', 'ar', 'vi',
+  'th', 'id', 'in', 'ms', 'pl', 'uk', 'cs', 'sk', 'hu', 'ro',
+  'bg', 'el', 'he', 'hi', 'fa', 'sv', 'da', 'fi', 'no', 'ca',
+]);
+
+/** 形如 es-ES / pt-BR / id-id / zh_Hans 的地区码 */
+const LOCALE_TAGGED = /^[a-z]{2}([-_][a-z]{2,4})?$/i;
 
 export function normalizeUrl(raw: string): string {
   const value = (raw ?? '').trim();
@@ -44,7 +73,7 @@ export function normalizeUrl(raw: string): string {
     const u = new URL(value);
     u.hash = '';
     for (const key of [...u.searchParams.keys()]) {
-      if (TRACKING_PARAMS.test(key)) u.searchParams.delete(key);
+      if (TRACKING_PARAMS.test(key) || DISPLAY_PARAMS.test(key)) u.searchParams.delete(key);
     }
     // 排序 query，保证 ?a=1&b=2 与 ?b=2&a=1 视为同一个 URL
     u.searchParams.sort();
@@ -67,6 +96,42 @@ export function normalizeUrl(raw: string): string {
  */
 export function urlKey(raw: string): string {
   return normalizeUrl(raw).replace(/^https?:\/\//, '').replace(/^www\./, '');
+}
+
+function isLocaleSegment(seg: string): boolean {
+  const s = seg.toLowerCase();
+  if (LOCALE_SEGMENTS.has(s)) return true;
+  // 带地区的形如 es-ES / pt-br / zh_Hans 几乎不可能是业务目录
+  return s.includes('-') || s.includes('_') ? LOCALE_TAGGED.test(s) : false;
+}
+
+/**
+ * 融合去重用的最终键：在 urlKey 之上再折叠「同一文档的多语言版本」。
+ *
+ * 语言段未必在第一段。常见的三种布局都要覆盖：
+ *   openai.com/es-ES/index/gpt-5-1/          第一段
+ *   alibabacloud.com/help/zh/model-studio/x  第二段（/help/ 之后）
+ *   learn.microsoft.com/id-id/azure/x        第一段
+ * 只看第一段的话，阿里云文档的 zh / tc / es 三个版本会同时占据融合结果
+ * 的第 1、4、7 名——正是折叠机制要消除的情况。
+ *
+ * 因此改为：删掉路径里所有「看起来是语言码」的段，删完为空则保留原样
+ * （`/zh/` 这种语言首页不会被折叠成根路径，避免不同站点首页混成一坨）。
+ *
+ * 仍只用于比较相等，不用于展示——展示仍用各后端返回的原始 URL。
+ */
+export function canonicalKey(raw: string): string {
+  const key = urlKey(raw);
+  if (!key) return '';
+  const slash = key.indexOf('/');
+  if (slash < 0) return key;
+
+  const host = key.slice(0, slash);
+  const segs = key.slice(slash + 1).split('/');
+  const kept = segs.filter((seg) => !(seg && isLocaleSegment(seg)));
+
+  if (kept.length === 0 || kept.length === segs.length) return key;
+  return `${host}/${kept.join('/')}`;
 }
 
 /* ------------------------------------------------------------------ *
@@ -263,6 +328,34 @@ export function unwrapBingUrl(raw: string): string {
   return url;
 }
 
+/**
+ * 极轻的相关性护栏。
+ *
+ * 为什么需要：Bing 网页结果的地区相关性很差。实测同一个查询
+ * 'DeepSeek V4.1 上下文长度是多少'，在 A 机器上返回一整屏 DeepSeek 官网，
+ * 在 B 机器上返回一整屏「查找 ChatGPT 历史发票」「下载 ChatGPT macOS 应用」——
+ * 完全跑题，但形式上是"正常结果"，会被原样融进最终列表，污染排序。
+ *
+ * 判据故意做得很松：标题或摘要里出现任意一个查询关键词就保留。
+ * 宁可漏杀几个边缘结果，也不要误杀真正相关的页面。
+ */
+export function relevantTo(query: string, text: string): boolean {
+  const hay = text.toLowerCase();
+
+  // 英文与数字：长度 >= 3 的片段才算关键词（v4.1、deepseek、2026）
+  const latin = query.toLowerCase().match(/[a-z0-9][a-z0-9.+-]{2,}/g) ?? [];
+  if (latin.some((w) => hay.includes(w))) return true;
+
+  // 中文没有空格，退化成 2-gram：命中任意一个连续两字即算相关
+  const cjk = query.replace(/[^\u3400-\u9fff]/g, '');
+  for (let i = 0; i + 2 <= cjk.length; i += 1) {
+    if (hay.includes(cjk.slice(i, i + 2))) return true;
+  }
+
+  // 查询本身没有可用关键词（例如纯符号），不做判断
+  return latin.length === 0 && cjk.length < 2;
+}
+
 export function parseBingHtml(html: string): { title: string; url: string; snippet: string }[] {
   const out: { title: string; url: string; snippet: string }[] = [];
 
@@ -285,20 +378,40 @@ export function parseBingHtml(html: string): { title: string; url: string; snipp
   return out;
 }
 
+const CJK = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
+
+/**
+ * 根据查询语言选择 Bing 的索引与市场。
+ *
+ * 之前固定 `setlang=zh-CN` + `Accept-Language: zh-CN`，中文查询没问题，
+ * 但英文查询会被强行导向中文区结果：搜「OpenAI GPT-5.1 release」拿到的是
+ * 「ChatGPT 国内入口」「官网网址指南」这类 SEO 站，而不是 openai.com 本身，
+ * 既污染融合结果，也让演示结论完全失真。
+ *
+ * 实测 `mkt=en-US` 会被服务端按出口 IP 覆盖，只有 `ensearch=1`（强制英文索引）
+ * 真正生效，所以英文查询必须带上它。
+ */
+function bingLocale(query: string): { params: string; lang: string } {
+  return CJK.test(query)
+    ? { params: 'mkt=zh-CN&setlang=zh-CN', lang: 'zh-CN,zh;q=0.9,en;q=0.8' }
+    : { params: 'mkt=en-US&setlang=en-US&ensearch=1', lang: 'en-US,en;q=0.9' };
+}
+
 const bingSearch: SearchBackend = {
   name: 'bing',
   available: () => config.enableBingSearch,
   async search(query, count) {
+    const locale = bingLocale(query);
     const url =
       `https://www.bing.com/search?q=${encodeURIComponent(query)}` +
-      `&count=${Math.min(count * 2, 30)}&setlang=zh-CN`;
+      `&count=${Math.min(count * 2, 30)}&${locale.params}`;
 
     const res = await fetch(url, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml',
-        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Accept-Language': locale.lang,
       },
       signal: AbortSignal.timeout(15000),
     });
@@ -309,7 +422,10 @@ const bingSearch: SearchBackend = {
     // 命中反爬 / 验证页时解析结果为空，明确报错而不是静默返回空数组
     if (parsed.length === 0) throw new Error('Bing 结果解析为空（可能被反爬拦截）');
 
-    return parsed.slice(0, count).map((r, i) => ({ ...r, source: 'bing', rank: i + 1 }));
+    // 丢弃与查询完全无关的结果（见 relevantTo 的注释）
+    const kept = parsed.filter((r) => relevantTo(query, `${r.title} ${r.snippet}`));
+
+    return kept.slice(0, count).map((r, i) => ({ ...r, source: 'bing', rank: i + 1 }));
   },
 };
 
@@ -335,23 +451,73 @@ export const allBackends: SearchBackend[] = [
 
 const RRF_K = 60;
 
+/** 判断文本是否含中文，用于在多语言镜像里挑一个更可读的版本作代表 */
+function hasCJK(s: string): boolean {
+  return /[\u3400-\u9fff]/.test(s);
+}
+
+const ZH_SIMP = new Set(['zh', 'zh-cn', 'zh-hans', 'cn', 'sc', 'chs']);
+const ZH_TRAD = new Set(['zh-tw', 'zh-hant', 'tw', 'tc', 'hk', 'cht']);
+
+/**
+ * 多语言镜像的「代表版本」优先级：数字越小越优先。
+ *   0 = 没有语言段（站点默认版本，通常是原文）
+ *   1 = 简体中文
+ *   2 = 繁体中文
+ *   3 = 其他语言（西语 / 印尼语 / 俄语……）
+ *
+ * 合并同一文档的多个语种版本时保留权重最低的那条，否则中文用户
+ * 搜索时会看到一条西语页面占据融合结果第一名的位置，标题完全读不懂。
+ */
+export function localeWeight(raw: string): number {
+  try {
+    const segs = new URL(raw).pathname
+      .split('/')
+      .filter(Boolean)
+      .map((s) => s.toLowerCase());
+    // 语言段可能不在第一段（阿里云是 /help/<lang>/），所以找第一个出现的
+    const idx = segs.findIndex((seg) => isLocaleSegment(seg));
+    if (idx < 0 || !segs[idx]) return 0;
+    const seg = segs[idx];
+    if (ZH_SIMP.has(seg)) return 1;
+    if (ZH_TRAD.has(seg)) return 2;
+    return 3;
+  } catch {
+    return 0;
+  }
+}
+
 export function fuse(lists: SearchHit[][], limit: number): FusedHit[] {
   const acc = new Map<string, { hit: SearchHit; score: number; sources: Set<string> }>();
 
   for (const list of lists) {
-    // 同一后端内部先去重：RRF 的语义是「每个后端对一个文档投一票」。
-    // 若某个源返回了同一文章的多个链接变体（tracking 参数不同、镜像页等），
-    // 归一化后会撞到同一个 key。不去重的话分数会被重复累加，
-    // 一条原本 rank 5 的结果可能被顶到第 1 位，而 sources 因为 Set 去重看不出异常。
-    const seenInList = new Set<string>();
+    // 第一遍：同源内部先按文档归并。
+    //
+    // RRF 的语义是「每个后端对一个文档投一票」。若某个源对同一篇文章返回了
+    // 多个语言版本或带不同追踪参数的链接，它们归一化后撞到同一个 key，
+    // 重复计分会把一条原本 rank 5 的结果顶到第 1 位。
+    //
+    // 归并时保留「最好读」的那一条（默认版本 > 中文 > 其他语言），
+    // 而不是单纯留下最先出现的——否则中文版会被排在前面的西语镜像挤掉。
+    const perList = new Map<string, SearchHit>();
+    for (const hit of list) {
+      const key = canonicalKey(hit.url) || hit.title.trim().toLowerCase();
+      if (!key) continue;
+      const prev = perList.get(key);
+      if (!prev) {
+        perList.set(key, hit);
+        continue;
+      }
+      const wNew = localeWeight(hit.url);
+      const wPrev = localeWeight(prev.url);
+      const better =
+        wNew < wPrev || (wNew === wPrev && (hit.rank || 99) < (prev.rank || 99));
+      if (better) perList.set(key, hit);
+    }
 
-    list.forEach((hit, index) => {
-      const key = urlKey(hit.url) || hit.title.trim().toLowerCase();
-      if (!key) return;
-      if (seenInList.has(key)) return;
-      seenInList.add(key);
-
-      const rank = hit.rank > 0 ? hit.rank : index + 1;
+    // 第二遍：跨源累加，一个文档被几个后端召回就累加几票
+    for (const [key, hit] of perList) {
+      const rank = hit.rank > 0 ? hit.rank : 1;
       const contribution = 1 / (RRF_K + rank);
       const found = acc.get(key);
 
@@ -362,7 +528,15 @@ export function fuse(lists: SearchHit[][], limit: number): FusedHit[] {
         if ((hit.snippet?.length ?? 0) > (found.hit.snippet?.length ?? 0)) {
           found.hit.snippet = hit.snippet;
         }
-        if (!found.hit.title && hit.title) found.hit.title = hit.title;
+        // 跨源之间同样保留更好读的语种版本
+        const wFound = localeWeight(found.hit.url);
+        const wNew = localeWeight(hit.url);
+        if (wNew < wFound || (wNew === wFound && !hasCJK(found.hit.title) && hasCJK(hit.title))) {
+          if (hit.url) found.hit.url = hit.url;
+          if (hit.title) found.hit.title = hit.title;
+        } else if (!found.hit.title && hit.title) {
+          found.hit.title = hit.title;
+        }
       } else {
         acc.set(key, {
           hit: { ...hit, rank },
@@ -370,7 +544,7 @@ export function fuse(lists: SearchHit[][], limit: number): FusedHit[] {
           sources: new Set([hit.source]),
         });
       }
-    });
+    }
   }
 
   return [...acc.values()]
