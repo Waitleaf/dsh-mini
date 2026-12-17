@@ -1,5 +1,6 @@
 import { parse, type HTMLElement } from 'node-html-parser';
 import { config } from '../config.js';
+import { netFetch } from '../net.js';
 import type { Tool } from './registry.js';
 
 const USER_AGENT =
@@ -115,7 +116,7 @@ export function htmlToText(html: string): { title: string; text: string } {
  * ------------------------------------------------------------------ */
 
 async function deepseekFetch(url: string): Promise<{ title: string; text: string }> {
-  const res = await fetch(`${config.baseURL}/v1/tools/fetch`, {
+  const res = await netFetch(`${config.baseURL}/v1/tools/fetch`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${config.apiKey}`,
@@ -178,7 +179,7 @@ export const webFetch: Tool = {
     let localError = '';
 
     try {
-      const res = await fetch(target, {
+      const res = await netFetch(target, {
         redirect: 'follow',
         signal: AbortSignal.timeout(15000),
         headers: {

@@ -1,4 +1,11 @@
-import 'dotenv/config';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+
+// 始终从项目根目录加载 .env（src/ 与 dist/ 的上层就是项目根），
+// 而不是依赖 cwd —— Runner 拉起 Agent 时 cwd 是题目工作目录，不是项目目录。
+const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+dotenv.config({ path: path.join(projectRoot, '.env') });
 
 function int(value: string | undefined, fallback: number): number {
   const n = Number(value);

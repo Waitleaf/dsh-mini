@@ -16,12 +16,15 @@
     "start": "npm run build && node dist/cli.js",
     "typecheck": "tsc --noEmit",
     "start:built": "node dist/cli.js",
-    "pack": "bash scripts/pack.sh"
+    "pack": "bash scripts/pack.sh",
+    "headless": "tsx src/headless.ts",
+    "test:headless": "tsx scripts/headless-test.ts"
   },
   "dependencies": {
     "dotenv": "^16.0.0",
     "node-html-parser": "^6.0.0",
-    "openai": "^4.0.0"
+    "openai": "^4.0.0",
+    "undici": "^6.29.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

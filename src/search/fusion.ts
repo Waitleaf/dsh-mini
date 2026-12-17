@@ -1,4 +1,5 @@
 import { config } from '../config.js';
+import { netFetch } from '../net.js';
 
 /* ------------------------------------------------------------------ *
  * 类型
@@ -142,7 +143,7 @@ const deepseekSearch: SearchBackend = {
   name: 'deepseek',
   available: () => config.enableDeepSeekSearch && Boolean(config.apiKey),
   async search(query, count) {
-    const res = await fetch(`${config.baseURL}/v1/tools/search`, {
+    const res = await netFetch(`${config.baseURL}/v1/tools/search`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.apiKey}`,
@@ -183,7 +184,7 @@ const tavilySearch: SearchBackend = {
       include_answer: false,
     };
     const call = (extra: Record<string, unknown>) =>
-      fetch('https://api.tavily.com/search', {
+      netFetch('https://api.tavily.com/search', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -221,7 +222,7 @@ const serperSearch: SearchBackend = {
   name: 'serper',
   available: () => Boolean(config.serperKey),
   async search(query, count) {
-    const res = await fetch('https://google.serper.dev/search', {
+    const res = await netFetch('https://google.serper.dev/search', {
       method: 'POST',
       headers: {
         'X-API-KEY': config.serperKey,
@@ -406,7 +407,7 @@ const bingSearch: SearchBackend = {
       `https://www.bing.com/search?q=${encodeURIComponent(query)}` +
       `&count=${Math.min(count * 2, 30)}&${locale.params}`;
 
-    const res = await fetch(url, {
+    const res = await netFetch(url, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',

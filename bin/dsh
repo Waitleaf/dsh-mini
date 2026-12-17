@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Harness Bench 无头入口包装器
+#
+# 用法（由 Runner 调用）：
+#   dsh --baseurl "<模型网关>" --key "<临时凭据>" prompt "<题目文本>"
+#
+# 约定：
+#   - 不改变启动目录：题目工作目录 / 产物 / 轨迹都相对调用方的 cwd
+#   - 不读 stdin、不依赖 TTY
+#   - 项目依赖 / .env 从脚本所在仓库根目录解析
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+while [ -L "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+bin_dir="$(cd -P "$(dirname "$src")" && pwd)"
+root="$(cd "$bin_dir/.." && pwd)"
+
+entry="$root/dist/headless.js"
+if [ ! -f "$entry" ]; then
+  (cd "$root" && npm run build >/dev/null 2>&1) || {
+    echo "[dsh] 未找到 $entry，且自动编译失败，请先在项目目录执行 npm run build" >&2
+    exit 1
+  }
+fi
+
+exec env NODE_NO_WARNINGS=1 node "$entry" "$@"

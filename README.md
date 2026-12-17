@@ -56,9 +56,11 @@
 dsh-mini/
 ├── src/
 │   ├── cli.ts              # REPL 入口、命令处理、工具轨迹渲染
+│   ├── headless.ts         # Harness Bench 无头入口（--baseurl/--key/prompt → <hb_result>）
 │   ├── agent.ts            # agent 主循环 + 流式分片重组 + 步数收尾
-│   ├── config.ts           # 环境变量收敛
+│   ├── config.ts           # 环境变量收敛（固定从项目根 .env 读取）
 │   ├── llm.ts              # DeepSeek 客户端（OpenAI 兼容）
+│   ├── net.ts              # 代理 / 临时 CA 感知的 fetch（HTTP(S)_PROXY、SSL_CERT_FILE）
 │   ├── ui.ts               # 终端视觉层（头像 / 信息卡 / 降级开关）
 │   ├── art.ts              # 头像像素数据（由 scripts/gen-art.py 生成，勿手改）
 │   ├── search/
@@ -66,11 +68,15 @@ dsh-mini/
 │   └── tools/
 │       ├── registry.ts     # 工具注册表
 │       ├── web-search.ts   # 搜索工具定义
-│       └── web-fetch.ts    # 抓取工具定义 + HTML 正文提取
+│       ├── web-fetch.ts    # 抓取工具定义 + HTML 正文提取
+│       └── write-file.ts   # write_file：把文本写入题目工作目录
+├── bin/
+│   └── dsh                 # 无头入口包装器（PATH 中可直接 `dsh ...`）
 ├── scripts/
 │   ├── smoke.ts            # 离线自测（不联网、不花钱）
 │   ├── live.ts             # 联网自检（验证各后端与融合链路）
 │   ├── demo.ts             # 分幕演示：召回 / 融合 / 覆盖对比 / 抓取 / 作答
+│   ├── headless-test.ts    # 无头契约自测（假网关 + 假代理，离线）
 │   ├── gen-art.py          # 立绘 → 终端半块字符像素数据（重新生成 art.ts）
 │   └── pack.sh             # 生成部署包 artifacts/dsh-mini.tar.gz
 ├── docs/
@@ -146,6 +152,34 @@ npm run demo -- "你的问题" --no-agent   # 只跑检索与抓取，不调模�
 - **非 TTY 自动降级**：管道、重定向、CI 环境下不输出任何转义序列与字符画，只打印三行纯文本，避免日志错乱。`UI=plain` 或 `NO_COLOR` 可强制降级。
 
 `docs/界面预览.png` 是用 PIL 把真实 ANSI 输出按等宽字体渲染出来的截图——终端配色没法直接截屏校验，这是唯一的验证手段。
+
+## 5.6 Harness Bench 无头模式（Runner 适配）
+
+`bin/dsh` 是对接 **Harness Bench Arena** 的无头入口，供 Runner 逐题拉起：
+
+```bash
+dsh --baseurl "https://<平台>/model/v1" --key "<临时凭据>" prompt "<题目文本>"
+```
+
+实现要点（对应平台契约）：
+
+| 要求 | 实现 |
+| --- | --- |
+| 固定 6 参数、不读 stdin、无 TTY | `src/headless.ts` 严格解析 `--baseurl/--key/prompt`，缺参退出码 2 |
+| 非流式 `POST <baseurl>/chat/completions` | 自带轻量客户端，`stream:false`，`Authorization: Bearer <key>` |
+| 继承代理与临时 CA | `src/net.ts`：`EnvHttpProxyAgent` 读取 `HTTP(S)_PROXY/NO_PROXY`，并合并 `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` 到信任列表；全部出站请求（模型 + 搜索 + 抓取）统一走这一层 |
+| 输出 `<hb_result>...</hb_result>` | stdout 只打印一组标记，内含 `{answer, outputs, trace}`，其余日志走 stderr |
+| 轨迹 `.jsonl` | `seq` 从 0 连续、`turn` 系统提示 0 其余 1、毫秒时间戳；工具行带 `name/arguments(对象)/result/end_time`；附件签名链接与临时凭据自动脱敏 |
+| 产物文件 | 新增 `write_file` 工具，只允许写当前工作目录内的相对路径，`outputs` 自动登记 |
+| 退出码 | 成功 0；失败写 stderr 并返回非 0 |
+
+本地离线验证（假网关 + 假 HTTP 代理）：
+
+```bash
+npm run test:headless     # 21 项断言：请求经代理、输出格式、轨迹字段、签名脱敏
+```
+
+部署时 `ln -sf /path/to/dsh-mini/bin/dsh /usr/local/bin/dsh`，Runner 即可用 `-- dsh` 直接调用。
 
 ## 6. 配置项
 
@@ -269,6 +303,7 @@ openai.com/ko-KR/index/gpt-5-1-for-developers/
 npm run smoke    # 离线：38 项断言，不联网、不花钱
 npm run live     # 联网：打印各后端结果数、耗时、去重与融合情况
 npm run demo     # 联网：分幕演示完整链路（检索 → 融合 → 抓取 → 作答）
+npm run test:headless  # 无头契约：假网关 + 假代理，21 项断言
 npm run typecheck
 ```
 
@@ -307,7 +342,7 @@ npm run typecheck
 
 - 架构设计参考 dsh 的公开文档与设计思想，**实现代码为本项目自行编写**
 - 未复制任何第三方 agent 框架的源码
-- 依赖仅 `openai`、`node-html-parser`、`dotenv`
+- 依赖仅 `openai`、`node-html-parser`、`dotenv`、`undici`（代理支持）
 
 ## License
 
