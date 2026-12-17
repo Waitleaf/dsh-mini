@@ -52,6 +52,8 @@ export interface RunOptions {
   stream?: boolean;
   /** 撞到 maxSteps 时是否强制收尾出一版答案，默认 true */
   finalizeOnLimit?: boolean;
+  /** 绝对时间截止点（毫秒时间戳）：超过后不再发起工具调用，直接进入收尾 */
+  deadlineAt?: number;
   events?: AgentEvents;
 }
 
@@ -151,15 +153,21 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
     maxSteps,
     stream = false,
     finalizeOnLimit = true,
+    deadlineAt,
     events,
   } = options;
 
   let steps = 0;
   let toolCalls = 0;
   let totalTokens = 0;
+  let hitDeadline = false;
+
+  /** 最近一次模型请求的耗时，用于截止时间前动态预留收尾预算 */
+  let lastCallMs = 0;
 
   /** 一次模型请求，自动处理流式 / 非流式差异 */
   const callModel = async (body: Record<string, unknown>) => {
+    const callStartedAt = Date.now();
     let message: { content?: string | null; tool_calls?: ToolCall[] } | undefined;
     let tokens = 0;
 
@@ -186,10 +194,20 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
     }
 
     if (!message) throw new Error('模型返回为空');
+    lastCallMs = Date.now() - callStartedAt;
     return { message, tokens };
   };
 
   while (steps < maxSteps) {
+    if (deadlineAt) {
+      const remaining = deadlineAt - Date.now();
+      // 剩余时间不够「再来一轮 + 收尾」时，直接进入收尾，避免被平台超时杀掉
+      const reserve = steps === 0 ? 0 : lastCallMs * 2 + 2000;
+      if (remaining <= reserve) {
+        hitDeadline = true;
+        break;
+      }
+    }
     steps += 1;
 
     const { message, tokens } = await callModel({
@@ -217,6 +235,15 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
     }
 
     for (const call of calls) {
+      if (deadlineAt && Date.now() >= deadlineAt) {
+        hitDeadline = true;
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: '（已到本次时间预算，跳过该工具调用）',
+        });
+        continue;
+      }
       toolCalls += 1;
 
       const name = call.function?.name ?? '';
@@ -267,5 +294,5 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
   }
 
   events?.onUsage?.(totalTokens);
-  return { steps, toolCalls, totalTokens, hitStepLimit: true };
+  return { steps, toolCalls, totalTokens, hitStepLimit: hitDeadline || steps >= maxSteps };
 }

@@ -177,6 +177,7 @@ export const webFetch: Tool = {
       : ctx.fetchMaxChars;
 
     let localError = '';
+    let binaryBlocked = false;
 
     try {
       const res = await netFetch(target, {
@@ -194,7 +195,19 @@ export const webFetch: Tool = {
       const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
       const buffer = await res.arrayBuffer();
       // 限制 2MB，避免大文件把内存撑爆
-      const raw = Buffer.from(buffer).subarray(0, 2 * 1024 * 1024).toString('utf8');
+      const bytes = Buffer.from(buffer).subarray(0, 2 * 1024 * 1024);
+      // 图片 / PDF / 压缩包等二进制内容没有可提取的正文，直接拒绝，
+      // 避免把乱码塞进模型上下文（Runner 的图片题附件就是这种情况）
+      const binaryType = /^(image|audio|video)\/|application\/(pdf|zip|octet-stream|wasm)/.test(contentType);
+      const magic =
+        (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) || // PNG
+        (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) || // JPEG
+        (bytes.subarray(0, 4).toString('latin1') === '%PDF');
+      if (binaryType || magic) {
+        binaryBlocked = true;
+        throw new Error(`非文本内容，无法抓取正文（${contentType || 'binary'}）`);
+      }
+      const raw = bytes.toString('utf8');
 
       let title = '';
       let text = '';
@@ -216,7 +229,7 @@ export const webFetch: Tool = {
       localError = err instanceof Error ? err.message : String(err);
     }
 
-    if (config.apiKey) {
+    if (!binaryBlocked && config.apiKey) {
       try {
         const fallback = await deepseekFetch(target.toString());
         if (fallback.text.trim()) {
